@@ -16,14 +16,14 @@ setup(
     packages=find_packages(exclude=["tests", "tests.*", "env", "env.*"]),
     python_requires=">=3.10",
     install_requires=[
-        "torch>=2.0",
+        "torch>=2.7.1",
         "numpy",
         "pandas",
         "scipy",
         "fastmcp",
         "requests",
         "langgraph",
-        "gremln @ git+https://github.com/czi-ai/GREmLN.git",
+        "gremln @ git+https://github.com/czi-ai/GREmLN.git@e1c5d8edbe2fe96568ff5451f15bc691722bb6a1",
     ],
     extras_require={
         "llm": ["ollama>=0.1.0"],
