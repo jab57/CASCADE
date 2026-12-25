@@ -232,7 +232,7 @@ pip install -r requirements.txt
 **Optional — GPU acceleration** (recommended for production; CPU works fine for evaluation):
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cu124 --force-reinstall
+pip install torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu126 --force-reinstall
 ```
 
 **Optional — LLM-powered biological insights** (requires [Ollama](https://ollama.ai)):
@@ -607,7 +607,7 @@ CASCADE/
 ## Requirements
 
 - Python 3.10+
-- PyTorch 2.0+ (with CUDA for GPU acceleration)
+- PyTorch 2.7.1 (CUDA build optional, for GPU acceleration)
 - LangGraph (for workflow orchestration)
 - MCP (Model Context Protocol SDK)
 - pandas, numpy

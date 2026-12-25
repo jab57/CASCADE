@@ -40,7 +40,7 @@ Thank you for your interest in contributing to CASCADE! This document provides g
    pip install pytest pytest-cov pytest-asyncio
 
    # Install PyTorch (CPU for development, GPU for production)
-   pip install torch --index-url https://download.pytorch.org/whl/cpu
+   pip install torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
    ```
 
 4. **Download the model checkpoint** (all other data is in the repo):

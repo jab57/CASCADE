@@ -1,5 +1,7 @@
 # Core dependencies
-torch==2.6.0+cu124  # CUDA 12.4 build; use matching wheel index for other CUDA versions
+torch==2.7.1  # for a CUDA build, see the optional GPU step in README.md
+torchvision==0.22.1
+torchaudio==2.7.1
 numpy==2.3.5
 pandas==2.3.3
 scipy==1.17.0
