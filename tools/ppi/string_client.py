@@ -17,6 +17,15 @@ _SSL_VERIFY = os.environ.get("CASCADE_SSL_NO_VERIFY", "0") != "1"
 _session = requests.Session()
 
 
+def _request_failed(exc: requests.RequestException) -> dict:
+    """Error result for a STRING request that got no usable answer."""
+    message = f"STRING API request failed: {exc}"
+    if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        message += (" (certificate verification failed; on a network with SSL "
+                    "inspection, set CASCADE_SSL_NO_VERIFY=1)")
+    return {"error": message}
+
+
 @dataclass
 class ProteinInteraction:
     """A protein-protein interaction from STRING."""
@@ -62,7 +71,10 @@ class STRINGClient:
             return self._cache[cache_key]
 
         # First, resolve gene symbol to STRING protein ID
-        protein_id = self._resolve_to_string_id(gene_symbol)
+        try:
+            protein_id = self._resolve_to_string_id(gene_symbol)
+        except requests.RequestException as e:
+            return _request_failed(e)
         if protein_id is None:
             return {
                 "error": f"Could not find protein '{gene_symbol}' in STRING database",
@@ -83,7 +95,7 @@ class STRINGClient:
             response.raise_for_status()
             data = response.json()
         except requests.RequestException as e:
-            return {"error": f"STRING API request failed: {str(e)}"}
+            return _request_failed(e)
 
         if not data:
             return {
@@ -136,7 +148,11 @@ class STRINGClient:
         return result
 
     def _resolve_to_string_id(self, gene_symbol: str) -> Optional[str]:
-        """Resolve a gene symbol to STRING protein ID."""
+        """Resolve a gene symbol to STRING protein ID.
+
+        Returns None if STRING has no match; raises requests.RequestException
+        if the request fails.
+        """
         url = f"{self.BASE_URL}/json/get_string_ids"
         params = {
             "identifiers": gene_symbol,
@@ -144,16 +160,12 @@ class STRINGClient:
             "limit": 1,
         }
 
-        try:
-            response = _session.get(url, params=params, timeout=self.timeout, verify=_SSL_VERIFY)
-            response.raise_for_status()
-            data = response.json()
+        response = _session.get(url, params=params, timeout=self.timeout, verify=_SSL_VERIFY)
+        response.raise_for_status()
+        data = response.json()
 
-            if data and len(data) > 0:
-                return data[0].get("stringId")
-        except requests.RequestException:
-            pass
-
+        if data and len(data) > 0:
+            return data[0].get("stringId")
         return None
 
     def _get_evidence_summary(self, item: dict) -> dict:

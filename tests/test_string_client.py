@@ -33,8 +33,47 @@ class TestResolveToStringId:
         mock_get.side_effect = requests.RequestException("Connection timeout")
 
         client = STRINGClient()
-        result = client._resolve_to_string_id("TP53")
-        assert result is None
+        with pytest.raises(requests.RequestException):
+            client._resolve_to_string_id("TP53")
+
+
+class TestLookupFailureVersusNoMatch:
+    """A failed request must not be reported as an unknown protein."""
+
+    @patch("tools.ppi.string_client._session.get")
+    def test_connection_failure_reports_request_failed(self, mock_get):
+        mock_get.side_effect = requests.ConnectionError("connection refused")
+
+        result = STRINGClient().get_interactions("APC")
+
+        assert result["error"] == "STRING API request failed: connection refused"
+
+    @patch("tools.ppi.string_client._session.get")
+    def test_certificate_failure_adds_hint(self, mock_get):
+        mock_get.side_effect = requests.exceptions.SSLError("[SSL: CERTIFICATE_VERIFY_FAILED]")
+
+        result = STRINGClient().get_interactions("APC")
+
+        assert result["error"].startswith("STRING API request failed:")
+        assert "CASCADE_SSL_NO_VERIFY=1" in result["error"]
+
+    @patch("tools.ppi.string_client._session.get")
+    def test_empty_answer_reports_protein_not_found(self, mock_get):
+        mock_get.return_value.json.return_value = []
+
+        result = STRINGClient().get_interactions("NOTAREALGENE")
+
+        assert "Could not find protein" in result["error"]
+
+    @patch("tools.ppi.string_client._session.get")
+    def test_failure_is_not_cached(self, mock_get):
+        mock_get.side_effect = requests.ConnectionError("down")
+        client = STRINGClient()
+        client.get_interactions("APC")
+        client.get_interactions("APC")
+
+        assert client._cache == {}
+        assert mock_get.call_count == 2
 
 
 class TestGetInteractions:
