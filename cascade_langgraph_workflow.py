@@ -100,6 +100,7 @@ class PerturbationAnalysisState(TypedDict):
     current_step: str                           # Current workflow node
     workflow_complete: bool                     # Whether analysis is done
     error_message: Optional[str]                # Error if any
+    gene_lookup_error: Optional[str]            # Failed Ensembl lookup the analysis went on without
     next_actions: List[str]                     # Pending analysis steps
     completed_actions: List[str]                # Completed analysis steps
     required_actions: List[str]                 # Analyses required by the current analysis_depth/gene_role (set by _decide_next_steps)
@@ -674,12 +675,21 @@ class CascadeWorkflow:
         gene = state["gene"]
         network_source = state.get("network_source", "cell_type")
 
+        from tools.gene_id_mapper import GeneLookupError
+
+        lookup_error = None
         if gene.upper().startswith("ENSG"):
             ensembl_id = gene.upper()
-            symbol = self.gene_mapper.ensembl_to_symbol(gene)
+            try:
+                symbol = self.gene_mapper.ensembl_to_symbol(gene, raise_on_failure=True)
+            except GeneLookupError as e:
+                symbol, lookup_error = None, str(e)
         else:
             symbol = self.gene_mapper.resolve_alias(gene)
-            ensembl_id = self.gene_mapper.symbol_to_ensembl(symbol)
+            try:
+                ensembl_id = self.gene_mapper.symbol_to_ensembl(symbol, raise_on_failure=True)
+            except GeneLookupError as e:
+                ensembl_id, lookup_error = None, str(e)
 
         # TCGA networks are symbol-native — the Ensembl ID is only used for
         # optional enrichment (embeddings, PPI). A symbol input that failed to
@@ -692,12 +702,14 @@ class CascadeWorkflow:
                 "current_step": "resolve_gene",
                 "ensembl_id": None,
                 "gene_symbol": symbol.upper(),
+                "gene_lookup_error": lookup_error,
             }
 
-        if ensembl_id is None:
+        # TCGA networks are keyed on symbols, so there is nothing to analyze without one
+        if ensembl_id is None or (lookup_error and symbol is None and network_source == "tcga"):
             return {
                 "current_step": "resolve_gene",
-                "error_message": f"Could not resolve gene '{gene}' to Ensembl ID",
+                "error_message": lookup_error or f"Could not resolve gene '{gene}' to Ensembl ID",
                 "next_actions": ["error"]
             }
 
@@ -706,6 +718,7 @@ class CascadeWorkflow:
         return {
             "current_step": "resolve_gene",
             "ensembl_id": ensembl_id,
+            "gene_lookup_error": lookup_error,
             "gene_symbol": symbol or ensembl_id
         }
 
@@ -1926,6 +1939,11 @@ class CascadeWorkflow:
                 )
         except Exception:
             pass
+        if state.get("gene_lookup_error"):
+            ensembl_enrichment_note = (
+                f"{state['gene_lookup_error']}. The analysis continued without that lookup; "
+                "some results may be missing."
+            )
 
         # Build summary with optional DoRothEA validation
         summary = {

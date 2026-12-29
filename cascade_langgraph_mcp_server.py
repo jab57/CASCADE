@@ -65,6 +65,7 @@ from mcp.server.lowlevel.server import request_ctx
 
 # Import our LangGraph workflow
 from cascade_langgraph_workflow import CascadeWorkflow, CellType, PerturbationType
+from tools.gene_id_mapper import GeneLookupError
 
 # Configure logging
 logging.basicConfig(
@@ -1687,7 +1688,7 @@ async def _quick_perturbation(args: dict) -> dict:
                              "Valid options: blca, brca, cesc, coad, hnsc, kirc, lihc, luad, lusc, ov, paad, prad, stad, ucec"}
         # TCGA networks use gene symbols — resolve symbol if Ensembl ID given
         if gene.upper().startswith("ENSG"):
-            symbol = workflow.gene_mapper.ensembl_to_symbol(gene)
+            symbol = workflow.gene_mapper.ensembl_to_symbol(gene, raise_on_failure=True)
             if symbol is None:
                 return {"error": f"Could not resolve Ensembl ID '{gene}'"}
             gene_id = symbol
@@ -1705,7 +1706,7 @@ async def _quick_perturbation(args: dict) -> dict:
         if gene.upper().startswith("ENSG"):
             gene_id = gene.upper()
         else:
-            gene_id = workflow.gene_mapper.symbol_to_ensembl(gene)
+            gene_id = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
             if gene_id is None:
                 return {"error": f"Could not resolve gene '{gene}'"}
         # Load network (cached after first access)
@@ -1897,7 +1898,7 @@ async def _cross_cell_comparison(args: dict) -> dict:
         state["gene_symbol"] = workflow.gene_mapper.ensembl_to_symbol(gene)
     else:
         state["gene_symbol"] = gene.upper()
-        state["ensembl_id"] = workflow.gene_mapper.symbol_to_ensembl(gene)
+        state["ensembl_id"] = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
 
     if state["ensembl_id"] is None:
         return {"error": f"Could not resolve gene '{gene}'"}
@@ -2002,7 +2003,7 @@ async def _find_similar(args: dict) -> dict:
         symbol = workflow.gene_mapper.ensembl_to_symbol(gene)
     else:
         symbol = gene.upper()
-        ensembl_id = workflow.gene_mapper.symbol_to_ensembl(gene)
+        ensembl_id = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
 
     if ensembl_id is None:
         return {"error": f"Could not resolve gene '{gene}'"}
@@ -2052,7 +2053,10 @@ async def _lookup_gene(args: dict) -> dict:
 
     if gene.upper().startswith("ENSG"):
         ensembl_id = gene.upper()
-        symbol = workflow.gene_mapper.ensembl_to_symbol(gene)
+        try:
+            symbol = workflow.gene_mapper.ensembl_to_symbol(gene, raise_on_failure=True)
+        except GeneLookupError as e:
+            return {"input": gene, "ensembl_id": ensembl_id, "status": "lookup_failed", "error": str(e)}
         return {
             "input": gene,
             "ensembl_id": ensembl_id,
@@ -2060,7 +2064,10 @@ async def _lookup_gene(args: dict) -> dict:
             "status": "found" if symbol else "symbol_not_found"
         }
     else:
-        ensembl_id = workflow.gene_mapper.symbol_to_ensembl(gene)
+        try:
+            ensembl_id = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
+        except GeneLookupError as e:
+            return {"input": gene, "gene_symbol": gene.upper(), "status": "lookup_failed", "error": str(e)}
         return {
             "input": gene,
             "gene_symbol": gene.upper(),
@@ -2078,6 +2085,8 @@ async def _get_gene_metadata(args: dict) -> dict:
     network_source = args.get("network_source", "cell_type")
     tcga_network = args.get("tcga_network")
 
+    lookup_error = None
+
     if network_source == "tcga":
         if not tcga_network:
             return {"error": "tcga_network is required when network_source='tcga'. "
@@ -2085,9 +2094,13 @@ async def _get_gene_metadata(args: dict) -> dict:
         # TCGA networks use gene symbols natively; convert an Ensembl ID back to a symbol.
         if gene.upper().startswith("ENSG"):
             ensembl_id = gene.upper()
-            gene_id = workflow.gene_mapper.ensembl_to_symbol(gene) or gene
+            gene_id = workflow.gene_mapper.ensembl_to_symbol(gene, raise_on_failure=True) or gene
         else:
-            ensembl_id = await asyncio.to_thread(workflow.gene_mapper.symbol_to_ensembl, gene)
+            # The ID is only an annotation here, so a failed lookup is noted, not fatal
+            try:
+                ensembl_id = await asyncio.to_thread(workflow.gene_mapper.symbol_to_ensembl, gene, raise_on_failure=True)
+            except GeneLookupError as e:
+                ensembl_id, lookup_error = None, str(e)
             gene_id = gene
         network_df = load_tcga_network(tcga_network)
         if isinstance(network_df, dict) and "error" in network_df:
@@ -2102,7 +2115,7 @@ async def _get_gene_metadata(args: dict) -> dict:
         if gene.upper().startswith("ENSG"):
             ensembl_id = gene.upper()
         else:
-            ensembl_id = await asyncio.to_thread(workflow.gene_mapper.symbol_to_ensembl, gene)
+            ensembl_id = await asyncio.to_thread(workflow.gene_mapper.symbol_to_ensembl, gene, raise_on_failure=True)
         if ensembl_id is None:
             return {"error": f"Could not resolve gene '{gene}'"}
         gene_id = ensembl_id
@@ -2157,7 +2170,8 @@ async def _get_gene_metadata(args: dict) -> dict:
         "num_targets": num_targets,
         "num_regulators": num_regulators,
         "is_transcription_factor": num_targets > 0,
-        "recommendations": recommendations
+        "recommendations": recommendations,
+        **({"ensembl_id_error": lookup_error} if lookup_error else {}),
     }
 
 
@@ -2177,7 +2191,7 @@ async def _find_gene_regulators(args: dict) -> dict:
             return {"error": "tcga_network is required when network_source='tcga'. "
                              "Valid options: blca, brca, cesc, coad, hnsc, kirc, lihc, luad, lusc, ov, paad, prad, stad, ucec"}
         gene_id = gene if not gene.upper().startswith("ENSG") else (
-            workflow.gene_mapper.ensembl_to_symbol(gene) or gene
+            workflow.gene_mapper.ensembl_to_symbol(gene, raise_on_failure=True) or gene
         )
         network_df = load_tcga_network(tcga_network)
         if isinstance(network_df, dict) and "error" in network_df:
@@ -2187,7 +2201,7 @@ async def _find_gene_regulators(args: dict) -> dict:
         cell_type = args.get("cell_type", "epithelial_cell")
         if err := _validate_cell_type(cell_type):
             return err
-        gene_id = workflow.gene_mapper.symbol_to_ensembl(gene)
+        gene_id = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
         if gene_id is None:
             return {"error": f"Could not resolve gene '{gene}'"}
         network_path = workflow.NETWORKS_DIR / cell_type / "network.tsv"
@@ -2220,7 +2234,7 @@ async def _find_gene_targets(args: dict) -> dict:
             return {"error": "tcga_network is required when network_source='tcga'. "
                              "Valid options: blca, brca, cesc, coad, hnsc, kirc, lihc, luad, lusc, ov, paad, prad, stad, ucec"}
         gene_id = gene if not gene.upper().startswith("ENSG") else (
-            workflow.gene_mapper.ensembl_to_symbol(gene) or gene
+            workflow.gene_mapper.ensembl_to_symbol(gene, raise_on_failure=True) or gene
         )
         network_df = load_tcga_network(tcga_network)
         if isinstance(network_df, dict) and "error" in network_df:
@@ -2230,7 +2244,7 @@ async def _find_gene_targets(args: dict) -> dict:
         cell_type = args.get("cell_type", "epithelial_cell")
         if err := _validate_cell_type(cell_type):
             return err
-        gene_id = workflow.gene_mapper.symbol_to_ensembl(gene)
+        gene_id = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
         if gene_id is None:
             return {"error": f"Could not resolve gene '{gene}'"}
         network_path = workflow.NETWORKS_DIR / cell_type / "network.tsv"
@@ -2258,7 +2272,7 @@ async def _get_protein_interactions(args: dict) -> dict:
 
     # Resolve Ensembl to symbol if needed (may call Ensembl API — run in thread)
     if gene.upper().startswith("ENSG"):
-        symbol = await asyncio.to_thread(workflow.gene_mapper.ensembl_to_symbol, gene)
+        symbol = await asyncio.to_thread(workflow.gene_mapper.ensembl_to_symbol, gene, raise_on_failure=True)
         if symbol is None:
             return {"error": f"Could not resolve Ensembl ID '{gene}'"}
         gene = symbol
@@ -2282,8 +2296,8 @@ async def _get_gene_similarity(args: dict) -> dict:
     gene2 = args["gene2"]
 
     # Resolve genes
-    ensembl1 = workflow.gene_mapper.symbol_to_ensembl(gene1)
-    ensembl2 = workflow.gene_mapper.symbol_to_ensembl(gene2)
+    ensembl1 = workflow.gene_mapper.symbol_to_ensembl(gene1, raise_on_failure=True)
+    ensembl2 = workflow.gene_mapper.symbol_to_ensembl(gene2, raise_on_failure=True)
 
     if ensembl1 is None:
         return {"error": f"Could not resolve gene '{gene1}'"}
@@ -2484,7 +2498,11 @@ async def _compare_gene_vulnerability(args: dict) -> dict:
 
     results = []
     for gene in genes:
-        ensembl_id = workflow.gene_mapper.symbol_to_ensembl(gene)
+        try:
+            ensembl_id = workflow.gene_mapper.symbol_to_ensembl(gene, raise_on_failure=True)
+        except GeneLookupError as e:
+            results.append({"gene": gene, "error": str(e)})
+            continue
         if ensembl_id is None:
             results.append({"gene": gene, "error": "Could not resolve"})
             continue
@@ -2830,7 +2848,10 @@ async def _resource_gene_metadata(symbol: str, cell_type: str) -> dict:
     if cell_type not in valid:
         return {"error": f"Unknown cell type '{cell_type}'. Valid: {valid}"}
 
-    ensembl_id = workflow.gene_mapper.symbol_to_ensembl(symbol)
+    try:
+        ensembl_id = workflow.gene_mapper.symbol_to_ensembl(symbol, raise_on_failure=True)
+    except GeneLookupError as e:
+        return {"error": str(e)}
     if ensembl_id is None:
         return {"error": f"Could not resolve gene symbol '{symbol}'"}
 
