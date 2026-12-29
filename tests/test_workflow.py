@@ -832,6 +832,29 @@ class TestSynthesizeTumorDataUnavailable:
         assert not self._unavailable(result)
 
 
+class TestSynthesizeStringUnavailable:
+    """A failed STRING lookup is not summarized as "no interactions"."""
+
+    def _synthesize(self, error, role="effector"):
+        state = {"gene": "APC", "gene_symbol": "APC", "gene_role": role,
+                 "ppi_interactions": {"error": error}}
+        return _make_workflow()._synthesize_evidence(state)
+
+    @pytest.mark.parametrize("role", ["effector", "isolated"])
+    def test_failed_lookup_is_reported(self, role):
+        result = self._synthesize("STRING API request failed: certificate", role)
+        findings = " ".join(result["key_findings"])
+        assert "STRING interaction data is unavailable" in findings
+        assert "no STRING interactions" not in findings
+        assert "could not be retrieved" in result["gene_role_context"]
+
+    def test_unknown_protein_is_not_a_failure(self):
+        result = self._synthesize("Could not find protein 'APC' in STRING database")
+        findings = " ".join(result["key_findings"])
+        assert "unavailable (" not in findings
+        assert "no STRING interactions" in findings
+
+
 class TestRouteNextAction:
     """Test _route_next_action maps state to correct node names."""
 

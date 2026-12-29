@@ -143,8 +143,20 @@ class PerturbationAnalysisState(TypedDict):
 # EVIDENCE SYNTHESIS HELPERS
 # =============================================================================
 
+def _string_failure(ppi) -> Optional[str]:
+    """Error message if the STRING lookup failed, else None.
+
+    "Could not find protein" is STRING's answer, not a failed lookup.
+    """
+    error = ppi.get("error") if isinstance(ppi, dict) else None
+    if error and not error.startswith("Could not find protein"):
+        return error
+    return None
+
+
 def _build_role_context(gene_role: str, total_affected: int, ppi_count: int,
-                        agreement_count: int, dorothea_validated: bool = False) -> Dict[str, str]:
+                        agreement_count: int, dorothea_validated: bool = False,
+                        ppi_failed: bool = False) -> Dict[str, str]:
     """Return context string and primary evidence source based on gene role."""
     if gene_role in ("master_regulator", "transcription_factor", "minor_regulator"):
         primary = "network_propagation"
@@ -175,12 +187,15 @@ def _build_role_context(gene_role: str, total_affected: int, ppi_count: int,
     else:
         primary = "unknown"
         context = "Gene role could not be determined."
+    if ppi_failed and gene_role in ("effector", "isolated"):
+        context += " STRING protein interactions could not be retrieved for this run."
     return {"context": context, "primary": primary}
 
 
 def _build_key_findings(gene_role: str, multi_source: list, agreements: list,
                         disagreements: list, total_affected: int, ppi_count: int,
-                        lincs_count: int, dorothea_validated: bool = False) -> List[str]:
+                        lincs_count: int, dorothea_validated: bool = False,
+                        ppi_error: Optional[str] = None) -> List[str]:
     """Generate human-readable key findings from synthesis results."""
     findings = []
 
@@ -218,11 +233,18 @@ def _build_key_findings(gene_role: str, multi_source: list, agreements: list,
                 f"Gene has no transcriptional targets but {ppi_count} STRING protein "
                 f"interaction partners — protein-level evidence is primary."
             )
-        else:
+        elif not ppi_error:
             findings.append(
                 "Gene has no transcriptional targets and no STRING interactions. "
                 "Embedding similarity is the only available evidence source."
             )
+
+    # A failed STRING lookup must not read as "no interactions"
+    if ppi_error:
+        findings.append(
+            f"STRING interaction data is unavailable ({ppi_error}). "
+            "Its absence from this report is not evidence either way."
+        )
 
     if dorothea_validated:
         findings.append(
@@ -1657,7 +1679,8 @@ class CascadeWorkflow:
         dorothea_validated = dorothea_validation.get("is_known_tf", False)
 
         role_context = _build_role_context(
-            gene_role, total_affected, ppi_count, len(agreements), dorothea_validated
+            gene_role, total_affected, ppi_count, len(agreements), dorothea_validated,
+            ppi_failed=_string_failure(ppi) is not None,
         )
 
         # --- 5. cBioPortal convergent evidence flag ---
@@ -1672,7 +1695,8 @@ class CascadeWorkflow:
         # --- 6. Build key findings ---
         key_findings = _build_key_findings(
             gene_role, multi_source, agreements, disagreements,
-            total_affected, ppi_count, len(lincs_list), dorothea_validated
+            total_affected, ppi_count, len(lincs_list), dorothea_validated,
+            ppi_error=_string_failure(ppi),
         )
 
         # Convergent cell-line + primary tumor evidence
@@ -2096,7 +2120,7 @@ Gene Role: {gene_role}
 - Known TF: {dorothea_validated} | Curated targets: {dorothea_targets} | Confidence: {dorothea_conf}
 
 ## STRING Protein Interactions
-- Partners ({len(ppi_names)} shown): {', '.join(ppi_names) if ppi_names else 'N/A'}
+- Partners ({len(ppi_names)} shown): {', '.join(ppi_names) if ppi_names else 'Unavailable (lookup failed)' if _string_failure(ppi) else 'N/A'}
 
 ## LINCS Experimental Knockdown
 - Genes affected: {lincs_total_effects} ({lincs_up} up / {lincs_down} down)
