@@ -54,6 +54,19 @@ _cb_consecutive_failures = 0
 _cb_total_failures = 0
 _cb_open_until = 0.0
 _cb_tripped_ever = False
+_cb_last_failure = ""  # reason shown while the breaker skips lookups
+
+
+class GeneLookupError(Exception):
+    """An Ensembl lookup got no usable answer (not the same as "gene not found")."""
+
+
+def _failure_message(reason) -> str:
+    message = f"Ensembl API request failed: {reason}"
+    if "CERTIFICATE_VERIFY_FAILED" in str(reason):
+        message += (" (certificate verification failed; on a network with SSL "
+                    "inspection, set CASCADE_SSL_NO_VERIFY=1)")
+    return message
 
 
 def _circuit_open() -> bool:
@@ -92,7 +105,9 @@ def ensembl_unreachable() -> bool:
 def reset_circuit_breaker() -> None:
     """Reset circuit-breaker state (test helper / manual recovery)."""
     global _cb_consecutive_failures, _cb_total_failures, _cb_open_until, _cb_tripped_ever
+    global _cb_last_failure
     with _cb_lock:
+        _cb_last_failure = ""
         _cb_consecutive_failures = 0
         _cb_total_failures = 0
         _cb_open_until = 0.0
@@ -160,83 +175,83 @@ class GeneIDMapper:
         gene_upper = gene_symbol.upper()
         return GENE_SYMBOL_ALIASES.get(gene_upper, gene_upper)
 
-    def symbol_to_ensembl(self, gene_symbol: str) -> Optional[str]:
-        """Convert gene symbol to Ensembl ID"""
+    def symbol_to_ensembl(self, gene_symbol: str,
+                          raise_on_failure: bool = False) -> Optional[str]:
+        """Convert gene symbol to Ensembl ID.
+
+        Returns None if Ensembl has no such gene. A failed lookup also returns
+        None, unless raise_on_failure is set, which raises GeneLookupError.
+        """
         # If already an Ensembl ID, return as-is
         if gene_symbol.upper().startswith("ENSG"):
             return gene_symbol.upper()
 
-        gene_symbol = self.resolve_alias(gene_symbol)
+        gene_upper = self.resolve_alias(gene_symbol).upper()
 
         # Check cache first
-        gene_upper = gene_symbol.upper()
         if gene_upper in self.cache["symbol_to_ensembl"]:
             return self.cache["symbol_to_ensembl"][gene_upper]
 
-        # Skip the call entirely if Ensembl is known-unreachable this process.
-        if _circuit_open():
-            logger.debug("Ensembl circuit breaker open — skipping lookup for %s", gene_symbol)
-            return None
+        data = self._query_ensembl(f"symbol/homo_sapiens/{gene_upper}", gene_symbol, raise_on_failure)
+        ensembl_id = (data or {}).get("id")
+        if ensembl_id:
+            self.cache["symbol_to_ensembl"][gene_upper] = ensembl_id
+            self.cache["ensembl_to_symbol"][ensembl_id] = gene_upper
+            self._save_cache()
+        return ensembl_id or None
 
-        # Query Ensembl API (rate-limited)
-        try:
-            url = f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene_symbol}"
-            headers = {"Content-Type": "application/json"}
-            with _ensembl_semaphore:
-                response = _session.get(url, headers=headers, timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY)
+    def ensembl_to_symbol(self, ensembl_id: str,
+                          raise_on_failure: bool = False) -> Optional[str]:
+        """Convert Ensembl ID to gene symbol.
 
-            # Any HTTP response (incl. 404 "gene not found") means Ensembl is reachable.
-            _record_ensembl_result(reachable=True)
-
-            if response.status_code == 200:
-                data = response.json()
-                ensembl_id = data.get("id")
-                if ensembl_id:
-                    # Cache the result
-                    self.cache["symbol_to_ensembl"][gene_upper] = ensembl_id
-                    self.cache["ensembl_to_symbol"][ensembl_id] = gene_upper
-                    self._save_cache()
-                    return ensembl_id
-        except Exception as e:
-            _record_ensembl_result(reachable=False)
-            logger.warning("Error querying Ensembl API for %s: %s", gene_symbol, e)
-
-        return None
-
-    def ensembl_to_symbol(self, ensembl_id: str) -> Optional[str]:
-        """Convert Ensembl ID to gene symbol"""
+        Failures are handled as in symbol_to_ensembl.
+        """
         # Check cache first
         if ensembl_id in self.cache["ensembl_to_symbol"]:
             return self.cache["ensembl_to_symbol"][ensembl_id]
 
+        data = self._query_ensembl(f"id/{ensembl_id}", ensembl_id, raise_on_failure)
+        gene_symbol = (data or {}).get("display_name")
+        if not gene_symbol:
+            return None
+        self.cache["ensembl_to_symbol"][ensembl_id] = gene_symbol.upper()
+        self.cache["symbol_to_ensembl"][gene_symbol.upper()] = ensembl_id
+        self._save_cache()
+        return gene_symbol.upper()
+
+    def _query_ensembl(self, path: str, query: str, raise_on_failure: bool) -> Optional[dict]:
+        """GET an Ensembl lookup. Returns None for "no such gene" (and for a
+        failure unless raise_on_failure is set)."""
+        global _cb_last_failure
+
         # Skip the call entirely if Ensembl is known-unreachable this process.
         if _circuit_open():
-            logger.debug("Ensembl circuit breaker open — skipping lookup for %s", ensembl_id)
-            return None
+            logger.debug("Ensembl circuit breaker open — skipping lookup for %s", query)
+            reason = f"skipped after repeated failures; last: {_cb_last_failure}"
+        else:
+            try:
+                with _ensembl_semaphore:  # rate limit
+                    response = _session.get(
+                        f"https://rest.ensembl.org/lookup/{path}",
+                        headers={"Content-Type": "application/json"},
+                        timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY,
+                    )
+                # Any HTTP response (incl. "gene not found") means Ensembl is reachable.
+                _record_ensembl_result(reachable=True)
+                if response.status_code == 200:
+                    return response.json()
+                # Ensembl answers an unknown gene with 400 (or 404)
+                if response.status_code in (400, 404):
+                    return None
+                reason = f"HTTP {response.status_code}"
+            except Exception as e:
+                _record_ensembl_result(reachable=False)
+                reason = _cb_last_failure = str(e)
+            logger.warning("Error querying Ensembl API for %s: %s", query, reason)
 
-        # Query Ensembl API (rate-limited)
-        try:
-            url = f"https://rest.ensembl.org/lookup/id/{ensembl_id}"
-            headers = {"Content-Type": "application/json"}
-            with _ensembl_semaphore:
-                response = _session.get(url, headers=headers, timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY)
-
-            # Any HTTP response (incl. 404) means Ensembl is reachable.
-            _record_ensembl_result(reachable=True)
-
-            if response.status_code == 200:
-                data = response.json()
-                gene_symbol = data.get("display_name")
-                if gene_symbol:
-                    # Cache the result
-                    self.cache["ensembl_to_symbol"][ensembl_id] = gene_symbol.upper()
-                    self.cache["symbol_to_ensembl"][gene_symbol.upper()] = ensembl_id
-                    self._save_cache()
-                    return gene_symbol.upper()
-        except Exception as e:
-            _record_ensembl_result(reachable=False)
-            logger.warning("Error querying Ensembl API for %s: %s", ensembl_id, e)
-
+        if raise_on_failure:
+            raise GeneLookupError(
+                f"Gene lookup failed for '{query}': {_failure_message(reason)}")
         return None
 
     def batch_symbol_to_ensembl(self, gene_symbols: List[str]) -> Dict[str, str]:

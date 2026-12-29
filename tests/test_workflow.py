@@ -1233,3 +1233,36 @@ class TestApiRateLimiting:
                 state = {"gene": "TP53", "gene_symbol": "TP53"}
                 asyncio.run(wf._fetch_cbioportal_impl(state))
         assert len(semaphore_acquired) == 1
+
+
+class TestResolveGeneLookupFailed:
+    """A failed Ensembl lookup is reported as such, not as an unknown gene."""
+
+    def _resolve(self, network_source):
+        import asyncio
+        from tools.gene_id_mapper import GeneLookupError
+        wf = _make_workflow()
+        wf.gene_mapper = MagicMock()
+        wf.gene_mapper.resolve_alias.return_value = "APC"
+        wf.gene_mapper.symbol_to_ensembl.side_effect = GeneLookupError("Gene lookup failed for 'APC'")
+        return asyncio.run(wf._resolve_gene({"gene": "APC", "network_source": network_source}))
+
+    def test_cell_type_analysis_stops_with_the_reason(self):
+        assert self._resolve("cell_type")["error_message"] == "Gene lookup failed for 'APC'"
+
+    def test_tcga_analysis_continues_and_records_the_reason(self):
+        result = self._resolve("tcga")
+        assert result["gene_symbol"] == "APC"
+        assert result["gene_lookup_error"] == "Gene lookup failed for 'APC'"
+
+    @pytest.mark.parametrize("network_source, stops", [("tcga", True), ("cell_type", False)])
+    def test_failed_symbol_lookup_for_ensembl_input(self, network_source, stops):
+        import asyncio
+        from tools.gene_id_mapper import GeneLookupError
+        wf = _make_workflow()
+        wf.gene_mapper = MagicMock()
+        wf.gene_mapper.ensembl_to_symbol.side_effect = GeneLookupError("Gene lookup failed")
+        result = asyncio.run(wf._resolve_gene(
+            {"gene": "ENSG00000134982", "network_source": network_source}))
+        assert ("error_message" in result) is stops
+        assert result.get("error_message" if stops else "gene_lookup_error") == "Gene lookup failed"

@@ -1,5 +1,6 @@
 """Tests for tools/gene_id_mapper.py — symbol/Ensembl conversion and caching."""
 
+import requests
 import pytest
 import os
 import json
@@ -324,3 +325,70 @@ class TestEnsemblCircuitBreaker:
         gim.reset_circuit_breaker()
         assert gim.ensembl_unreachable() is False
         assert gim._circuit_open() is False
+
+
+class TestLookupFailureVersusNotFound:
+    """A failed request must not look like an unknown gene, and is never cached."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_breaker(self):
+        gim.reset_circuit_breaker()
+        yield
+        gim.reset_circuit_breaker()
+
+    @pytest.fixture
+    def mapper(self, tmp_path):
+        return GeneIDMapper(cache_file=str(tmp_path / "cache.json"))
+
+    @staticmethod
+    def _assert_nothing_cached(mapper):
+        assert mapper.cache == {"symbol_to_ensembl": {}, "ensembl_to_symbol": {}}
+        assert not os.path.exists(mapper.cache_file)
+
+    @pytest.mark.parametrize("method, query", [
+        ("symbol_to_ensembl", "APC"), ("ensembl_to_symbol", "ENSG00000134982")])
+    @patch("tools.gene_id_mapper._session.get")
+    def test_connection_failure_is_lookup_failed(self, mock_get, mapper, method, query):
+        mock_get.side_effect = requests.ConnectionError("connection refused")
+        lookup = getattr(mapper, method)
+
+        with pytest.raises(gim.GeneLookupError, match="Ensembl API request failed: connection refused"):
+            lookup(query, raise_on_failure=True)
+        assert lookup(query) is None
+        assert mock_get.call_count == 2
+        self._assert_nothing_cached(mapper)
+
+    @patch("tools.gene_id_mapper._session.get")
+    def test_certificate_hint_survives_open_breaker(self, mock_get, mapper):
+        mock_get.side_effect = requests.exceptions.SSLError("[SSL: CERTIFICATE_VERIFY_FAILED]")
+        for i in range(gim._CB_FAIL_THRESHOLD + 1):
+            with pytest.raises(gim.GeneLookupError, match="CASCADE_SSL_NO_VERIFY=1"):
+                mapper.symbol_to_ensembl(f"GENE{i}", raise_on_failure=True)
+        assert mock_get.call_count == gim._CB_FAIL_THRESHOLD
+
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    @patch("tools.gene_id_mapper._session.get")
+    def test_server_error_is_lookup_failed(self, mock_get, mapper, status):
+        mock_get.return_value.status_code = status
+        with pytest.raises(gim.GeneLookupError, match=f"HTTP {status}"):
+            mapper.symbol_to_ensembl("APC", raise_on_failure=True)
+        self._assert_nothing_cached(mapper)
+
+    @pytest.mark.parametrize("status, body", [(400, {"error": "No valid lookup found"}),
+                                              (404, {}), (200, {})])
+    @patch("tools.gene_id_mapper._session.get")
+    def test_empty_answer_is_not_found(self, mock_get, mapper, status, body):
+        mock_get.return_value.status_code = status
+        mock_get.return_value.json.return_value = body
+        assert mapper.symbol_to_ensembl("NOTAGENE", raise_on_failure=True) is None
+        assert mapper.ensembl_to_symbol("ENSG99999999999", raise_on_failure=True) is None
+        self._assert_nothing_cached(mapper)
+
+    @patch("tools.gene_id_mapper._session.get")
+    def test_cached_gene_never_touches_network(self, mock_get, mapper):
+        mapper.cache["symbol_to_ensembl"]["APC"] = "ENSG00000134982"
+        mapper.cache["ensembl_to_symbol"]["ENSG00000134982"] = "APC"
+        assert mapper.symbol_to_ensembl("APC", raise_on_failure=True) == "ENSG00000134982"
+        assert mapper.ensembl_to_symbol("ENSG00000134982", raise_on_failure=True) == "APC"
+        mock_get.assert_not_called()
+

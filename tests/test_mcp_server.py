@@ -331,7 +331,7 @@ class TestAdditionalHandlers:
         mock_model.is_gene_in_vocab.return_value = True
         mock_model.compute_similarity.return_value = 0.75
         self.mock_workflow._get_model.return_value = mock_model
-        self.mock_workflow.gene_mapper.symbol_to_ensembl.side_effect = lambda g: {
+        self.mock_workflow.gene_mapper.symbol_to_ensembl.side_effect = lambda g, **kwargs: {
             "TP53": "ENSG00000141510",
             "MYC": "ENSG00000136997",
         }.get(g)
