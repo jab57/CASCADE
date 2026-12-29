@@ -5,6 +5,7 @@ implementations by mocking the workflow and external dependencies.
 """
 
 import pytest
+from tools.gene_id_mapper import GeneLookupError
 import json
 import asyncio
 from unittest.mock import patch, MagicMock, AsyncMock
@@ -791,6 +792,23 @@ class TestAdditionalHandlers:
 
 # ---------------------------------------------------------------------------
 # Tests for MCP Resources
+
+    @pytest.mark.parametrize("lookup, reason", [
+        ({"side_effect": GeneLookupError("Gene lookup failed for 'MYC'")}, "Gene lookup failed for 'MYC'"),
+        ({"return_value": None}, "no Ensembl ID for 'MYC'"),
+    ])
+    def test_quick_perturbation_tcga_without_ensembl_id_says_so(self, lookup, reason):
+        import pandas as pd
+        network = pd.DataFrame({"regulator": ["MYC"], "target": ["NPM1"], "mi": [0.5]})
+        self.mock_workflow.gene_mapper.symbol_to_ensembl.configure_mock(**lookup)
+        with patch("tools.loader.load_tcga_network", return_value=network):
+            data = json.loads(self._call("quick_perturbation", {
+                "gene": "MYC", "network_source": "tcga", "tcga_network": "brca"})[0].text)
+
+        assert data["embedding_enhanced"] is False
+        assert data["note"] == f"Network-only ({reason})"
+
+
 # ---------------------------------------------------------------------------
 
 class TestMCPResources:

@@ -1266,3 +1266,24 @@ class TestResolveGeneLookupFailed:
             {"gene": "ENSG00000134982", "network_source": network_source}))
         assert ("error_message" in result) is stops
         assert result.get("error_message" if stops else "gene_lookup_error") == "Gene lookup failed"
+
+    def test_tcga_perturbation_without_ensembl_id_says_why(self):
+        import asyncio
+        import pandas as pd
+        network = pd.DataFrame({"regulator": ["APC"], "target": ["X"], "mi": [0.5]})
+        state = {"gene": "APC", "gene_symbol": "APC", "ensembl_id": None,
+                 "network_source": "tcga", "tcga_network": "brca",
+                 "perturbation_type": "knockdown", "gene_lookup_error": "Gene lookup failed"}
+        with patch("tools.loader.load_tcga_network", return_value=network):
+            result = asyncio.run(_make_workflow()._run_perturbation_impl(state))
+        assert result["embedding_enhanced"] is False
+        assert result["note"] == "Network-only (Gene lookup failed)"
+
+    @pytest.mark.parametrize("step", ["_find_similar_genes_impl", "_cross_cell_comparison_impl"])
+    def test_steps_needing_the_id_report_the_reason(self, step):
+        import asyncio
+        state = {"gene": "APC", "gene_symbol": "APC", "ensembl_id": None,
+                 "gene_lookup_error": "Gene lookup failed"}
+        wf = _make_workflow()
+        wf.NETWORKS_DIR = MagicMock()
+        assert asyncio.run(getattr(wf, step)(state)) == {"error": "Gene lookup failed"}
