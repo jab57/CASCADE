@@ -57,7 +57,7 @@ class TestSymbolToEnsembl:
         result = mapper_with_cache.symbol_to_ensembl("ENSG00000136997")
         assert result == "ENSG00000136997"
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_api_fallback(self, mock_get, mapper_empty):
         """When not in cache, query Ensembl REST API."""
         mock_response = MagicMock()
@@ -69,7 +69,7 @@ class TestSymbolToEnsembl:
         assert result == "ENSG00000012048"
         mock_get.assert_called_once()
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_unknown_gene_returns_none(self, mock_get, mapper_empty):
         """Unknown gene should return None."""
         mock_response = MagicMock()
@@ -79,7 +79,7 @@ class TestSymbolToEnsembl:
         result = mapper_empty.symbol_to_ensembl("FAKEGENE123")
         assert result is None
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_api_error_returns_none(self, mock_get, mapper_empty):
         """Network error should return None gracefully."""
         mock_get.side_effect = Exception("Connection timeout")
@@ -91,7 +91,7 @@ class TestEnsemblToSymbol:
     def test_cached_lookup(self, mapper_with_cache):
         assert mapper_with_cache.ensembl_to_symbol("ENSG00000136997") == "MYC"
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_api_fallback(self, mock_get, mapper_empty):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -101,7 +101,7 @@ class TestEnsemblToSymbol:
         result = mapper_empty.ensembl_to_symbol("ENSG00000134982")
         assert result == "APC"
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_unknown_id_returns_none(self, mock_get, mapper_empty):
         mock_response = MagicMock()
         mock_response.status_code = 404
@@ -112,7 +112,7 @@ class TestEnsemblToSymbol:
 
 
 class TestCachePersistence:
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_cache_saved_after_api_lookup(self, mock_get, mapper_empty):
         """After an API lookup, the result should be cached to disk."""
         mock_response = MagicMock()
@@ -154,7 +154,7 @@ class TestEnsemblRateLimiting:
         import threading
         assert isinstance(gim._ensembl_semaphore, type(threading.Semaphore()))
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_symbol_lookup_completes_with_semaphore(self, mock_get, tmp_path):
         """symbol_to_ensembl completes without deadlock when semaphore is present."""
         from tools.gene_id_mapper import GeneIDMapper
@@ -169,7 +169,7 @@ class TestEnsemblRateLimiting:
         assert result == "ENSG00000136997"
         assert mock_get.call_count == 1
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_ensembl_lookup_completes_with_semaphore(self, mock_get, tmp_path):
         """ensembl_to_symbol completes without deadlock when semaphore is present."""
         from tools.gene_id_mapper import GeneIDMapper
@@ -192,7 +192,7 @@ class TestEnsemblSSLVerify:
         """The module toggle follows CASCADE_SSL_NO_VERIFY."""
         assert (os.environ.get("CASCADE_SSL_NO_VERIFY", "0") != "1") is gim._SSL_VERIFY
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_symbol_lookup_passes_verify(self, mock_get, tmp_path):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -205,7 +205,7 @@ class TestEnsemblSSLVerify:
 
         assert mock_get.call_args.kwargs["verify"] is False
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_ensembl_lookup_passes_verify(self, mock_get, tmp_path):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -220,7 +220,7 @@ class TestEnsemblSSLVerify:
 
 
 class TestEnsemblTimeout:
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_lookup_uses_short_timeout(self, mock_get, tmp_path):
         """A single lookup must not be able to block for 10s."""
         mock_response = MagicMock()
@@ -239,7 +239,7 @@ class TestEnsemblCircuitBreaker:
     """After repeated transport failures, lookups short-circuit instead of each
     burning a full timeout — this is what bounds a many-gene comprehensive run."""
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_trips_after_threshold_consecutive_failures(self, mock_get, tmp_path):
         mock_get.side_effect = Exception("Read timed out")
         mapper = GeneIDMapper(cache_file=str(tmp_path / "cache.json"))
@@ -256,7 +256,7 @@ class TestEnsemblCircuitBreaker:
         assert mock_get.call_count == gim._CB_FAIL_THRESHOLD
         assert gim.ensembl_unreachable() is True
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_ensembl_to_symbol_also_short_circuits(self, mock_get, tmp_path):
         mock_get.side_effect = Exception("SSL error")
         mapper = GeneIDMapper(cache_file=str(tmp_path / "cache.json"))
@@ -266,7 +266,7 @@ class TestEnsemblCircuitBreaker:
         assert mapper.ensembl_to_symbol("ENSG00000000000") is None
         assert mock_get.call_count == pre  # skipped, breaker already open
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_http_404_does_not_trip_breaker(self, mock_get, tmp_path):
         """A 404 is a reachable Ensembl saying 'no such gene' — not an outage."""
         mock_response = MagicMock()
@@ -279,7 +279,7 @@ class TestEnsemblCircuitBreaker:
         assert gim._circuit_open() is False
         assert mock_get.call_count == gim._CB_FAIL_THRESHOLD + 3
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_success_resets_failure_streak(self, mock_get, tmp_path):
         ok = MagicMock()
         ok.status_code = 200
@@ -297,7 +297,7 @@ class TestEnsemblCircuitBreaker:
         mapper.symbol_to_ensembl("D")
         assert gim._circuit_open() is False
 
-    @patch("tools.gene_id_mapper.requests.get")
+    @patch("tools.gene_id_mapper._session.get")
     def test_trips_on_cumulative_failures_despite_interleaved_success(self, mock_get, tmp_path):
         """A degraded endpoint (~1 in 3 calls succeeds) never hits the consecutive
         threshold, but net-accumulating failures still trip the breaker."""

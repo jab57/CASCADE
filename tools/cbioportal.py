@@ -9,16 +9,35 @@ API: https://www.cbioportal.org/api
 Data: TCGA PanCancer Atlas 2018 (~10,000 primary tumor samples, 32 cancer types)
 """
 
+import logging
 import os
 
 import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 _BASE_URL = "https://www.cbioportal.org/api"
 _TIMEOUT = 15
-_MAX_WORKERS = 8  # concurrent API calls per function call
+# molecular-data queries are split into this many parallel requests: one request
+# for all 32 studies takes about 2 s, eight smaller ones about 0.5 s.
+_CHUNKS = 8
 _SSL_VERIFY = os.environ.get("CASCADE_SSL_NO_VERIFY", "0") != "1"
+
+logger = logging.getLogger(__name__)
+
+# Shared so connections are reused across calls and worker threads; not mutated
+# after setup. Failed requests are retried once (the POSTs here only read data).
+_session = requests.Session()
+_session.mount("https://", HTTPAdapter(pool_maxsize=64, max_retries=Retry(
+    total=1,
+    backoff_factor=0.5,
+    status_forcelist=(429, 502, 503, 504),
+    allowed_methods=("GET", "POST"),
+    respect_retry_after_header=False,
+    raise_on_status=False,
+)))
 
 # TCGA PanCancer Atlas 2018 — 32 cancer types
 # Keys: cBioPortal study prefix; Values: human-readable cancer type name
@@ -58,116 +77,76 @@ _TCGA_STUDIES = {
 }
 
 
+_SUFFIX = "_tcga_pan_can_atlas_2018"
+_DATA_SOURCE = "TCGA PanCancer Atlas 2018 (cBioPortal)"
+
+
 def _get_entrez_id(gene_symbol: str) -> Optional[int]:
-    """Resolve gene symbol to Entrez ID via cBioPortal API."""
-    try:
-        resp = requests.get(f"{_BASE_URL}/genes/{gene_symbol}", timeout=_TIMEOUT, verify=_SSL_VERIFY)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return resp.json().get("entrezGeneId")
-    except requests.RequestException:
+    """Resolve gene symbol to Entrez ID via cBioPortal API.
+
+    Returns None if cBioPortal does not know the gene; raises
+    requests.RequestException if the request fails.
+    """
+    resp = _session.get(f"{_BASE_URL}/genes/{gene_symbol}", timeout=_TIMEOUT, verify=_SSL_VERIFY)
+    if resp.status_code == 404:
         return None
+    resp.raise_for_status()
+    return resp.json().get("entrezGeneId")
 
 
-def _fetch_expression_for_study(cancer_prefix: str, entrez_id: int) -> tuple:
-    """Fetch mRNA z-scores for one TCGA PanCancer Atlas study.
+def _post(path: str, body, projection: str = "SUMMARY") -> list:
+    """POST to a multi-study fetch endpoint. Raises requests.RequestException on failure."""
+    resp = _session.post(
+        f"{_BASE_URL}/{path}",
+        params={"projection": projection},
+        json=body,
+        timeout=_TIMEOUT,
+        verify=_SSL_VERIFY,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
-    Returns (cancer_prefix, list_of_z_scores).
-    Returns empty list on 404 (study/profile doesn't exist) or any error.
+
+def _fetch_by_study(endpoint: str, profile: str, entrez_id: int, chunks: int = 1) -> dict:
+    """Fetch one gene's records from a molecular profile in all TCGA studies.
+
+    Studies are split across ``chunks`` parallel requests; any failure raises.
+    Returns {cancer_prefix: [records]}; studies without records are absent.
     """
-    suffix = "_tcga_pan_can_atlas_2018"
-    profile_id = f"{cancer_prefix}{suffix}_rna_seq_v2_mrna_median_Zscores"
-    sample_list_id = f"{cancer_prefix}{suffix}_rna_seq_v2_mrna"
+    studies = list(_TCGA_STUDIES)
 
-    try:
-        resp = requests.get(
-            f"{_BASE_URL}/molecular-profiles/{profile_id}/molecular-data",
-            params={
-                "sampleListId": sample_list_id,
-                "entrezGeneId": entrez_id,
-                "projection": "SUMMARY",
-            },
-            timeout=_TIMEOUT,
-            verify=_SSL_VERIFY,
-        )
-        if resp.status_code == 404:
-            return cancer_prefix, []
-        resp.raise_for_status()
-        data = resp.json()
-        values = [d["value"] for d in data if d.get("value") is not None]
-        return cancer_prefix, values
-    except Exception:
-        return cancer_prefix, []
+    def fetch(group):
+        return _post(f"{endpoint}/fetch", {
+            "entrezGeneIds": [entrez_id],
+            "molecularProfileIds": [f"{ct}{_SUFFIX}_{profile}" for ct in group],
+        })
+
+    by_study = {}
+    with ThreadPoolExecutor(max_workers=chunks) as executor:
+        for records in executor.map(fetch, [studies[i::chunks] for i in range(chunks)]):
+            for d in records:
+                ct = d["molecularProfileId"].split(_SUFFIX)[0]
+                by_study.setdefault(ct, []).append(d)
+    return by_study
 
 
-def _fetch_alterations_for_study(cancer_prefix: str, entrez_id: int) -> dict:
-    """Fetch mutation and GISTIC CNA data for one TCGA PanCancer Atlas study.
+def _fetch_sequenced_counts() -> dict:
+    """Return {cancer_prefix: number of sequenced samples} for all TCGA studies."""
+    lists = _post(
+        "sample-lists/fetch",
+        [f"{ct}{_SUFFIX}_sequenced" for ct in _TCGA_STUDIES],
+        projection="DETAILED",
+    )
+    return {d["sampleListId"].split(_SUFFIX)[0]: d["sampleCount"] for d in lists}
 
-    Returns a dict with keys: cancer_prefix, mut_count, mut_total,
-    amp_count, del_count, cna_total.
-    """
-    suffix = "_tcga_pan_can_atlas_2018"
-    result = {
-        "cancer_prefix": cancer_prefix,
-        "mut_count": 0,
-        "mut_total": 0,
-        "amp_count": 0,
-        "del_count": 0,
-        "cna_total": 0,
-    }
 
-    # --- Mutations ---
-    mut_profile = f"{cancer_prefix}{suffix}_mutations"
-    seq_list = f"{cancer_prefix}{suffix}_sequenced"
-    try:
-        mut_resp = requests.get(
-            f"{_BASE_URL}/molecular-profiles/{mut_profile}/mutations",
-            params={
-                "sampleListId": seq_list,
-                "entrezGeneId": entrez_id,
-                "projection": "SUMMARY",
-            },
-            timeout=_TIMEOUT,
-            verify=_SSL_VERIFY,
-        )
-        if mut_resp.status_code == 200:
-            mutations = mut_resp.json()
-            result["mut_count"] = len(
-                {m["sampleId"] for m in mutations if "sampleId" in m}
-            )
-            sl_resp = requests.get(
-                f"{_BASE_URL}/sample-lists/{seq_list}", timeout=_TIMEOUT, verify=_SSL_VERIFY
-            )
-            if sl_resp.status_code == 200:
-                result["mut_total"] = sl_resp.json().get("sampleCount", 0)
-    except Exception:
-        pass
+def _error(gene_symbol: str, message: str) -> dict:
+    return {"gene": gene_symbol, "error": message, "data_source": _DATA_SOURCE}
 
-    # --- GISTIC discrete CNA ---
-    # value: 2=amplification, 1=gain, 0=diploid, -1=hetloss, -2=homdel
-    cna_profile = f"{cancer_prefix}{suffix}_gistic"
-    cna_list = f"{cancer_prefix}{suffix}_cna"
-    try:
-        cna_resp = requests.get(
-            f"{_BASE_URL}/molecular-profiles/{cna_profile}/molecular-data",
-            params={
-                "sampleListId": cna_list,
-                "entrezGeneId": entrez_id,
-                "projection": "SUMMARY",
-            },
-            timeout=_TIMEOUT,
-            verify=_SSL_VERIFY,
-        )
-        if cna_resp.status_code == 200:
-            cna_data = cna_resp.json()
-            result["amp_count"] = sum(1 for d in cna_data if d.get("value") == 2)
-            result["del_count"] = sum(1 for d in cna_data if d.get("value") == -2)
-            result["cna_total"] = len(cna_data)
-    except Exception:
-        pass
 
-    return result
+def _request_failed(gene_symbol: str, exc: Exception) -> dict:
+    logger.warning("cBioPortal request failed for %s: %s", gene_symbol, exc)
+    return _error(gene_symbol, f"cBioPortal request failed: {exc}")
 
 
 def get_gene_tumor_expression(gene_symbol: str, top_n: int = 10) -> dict:
@@ -191,41 +170,32 @@ def get_gene_tumor_expression(gene_symbol: str, top_n: int = 10) -> dict:
         - data_source: str
         - error: str (only on failure)
     """
-    entrez_id = _get_entrez_id(gene_symbol)
-    if entrez_id is None:
-        return {
-            "gene": gene_symbol,
-            "error": f"Gene '{gene_symbol}' not found in cBioPortal",
-            "data_source": "TCGA PanCancer Atlas 2018 (cBioPortal)",
-        }
+    try:
+        entrez_id = _get_entrez_id(gene_symbol)
+        if entrez_id is None:
+            return _error(gene_symbol, f"Gene '{gene_symbol}' not found in cBioPortal")
+        by_study = _fetch_by_study(
+            "molecular-data", "rna_seq_v2_mrna_median_Zscores", entrez_id, _CHUNKS)
+    except requests.RequestException as e:
+        return _request_failed(gene_symbol, e)
 
     cancer_stats = []
     all_values = []
 
-    with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as executor:
-        futures = {
-            executor.submit(_fetch_expression_for_study, ct, entrez_id): ct
-            for ct in _TCGA_STUDIES
-        }
-        for future in as_completed(futures):
-            ct, values = future.result()
-            if not values:
-                continue
-            mean_z = sum(values) / len(values)
-            cancer_stats.append({
-                "cancer_type": _TCGA_STUDIES[ct],
-                "cancer_prefix": ct,
-                "mean_z_score": round(mean_z, 3),
-                "num_samples": len(values),
-            })
-            all_values.extend(values)
+    for ct, cancer_name in _TCGA_STUDIES.items():
+        values = [d["value"] for d in by_study.get(ct, []) if d.get("value") is not None]
+        if not values:
+            continue
+        cancer_stats.append({
+            "cancer_type": cancer_name,
+            "cancer_prefix": ct,
+            "mean_z_score": round(sum(values) / len(values), 3),
+            "num_samples": len(values),
+        })
+        all_values.extend(values)
 
     if not cancer_stats:
-        return {
-            "gene": gene_symbol,
-            "error": f"No expression data found for '{gene_symbol}' in TCGA PanCancer Atlas",
-            "data_source": "TCGA PanCancer Atlas 2018 (cBioPortal)",
-        }
+        return _error(gene_symbol, f"No expression data found for '{gene_symbol}' in TCGA PanCancer Atlas")
 
     cancer_stats.sort(key=lambda x: x["mean_z_score"], reverse=True)
     pan_cancer_mean_z = round(sum(all_values) / len(all_values), 3)
@@ -245,7 +215,8 @@ def get_gene_alteration_frequency(gene_symbol: str) -> dict:
     Somatic mutation and copy-number alteration (CNA) frequency across TCGA PanCancer Atlas.
 
     Queries mutation and GISTIC CNA data for all 32 TCGA PanCancer Atlas cancer types
-    concurrently and returns pan-cancer and per-cancer alteration rates.
+    concurrently and returns pan-cancer and per-cancer alteration rates. If any
+    request fails, returns an error rather than rates from partial data.
 
     Args:
         gene_symbol: Gene symbol (e.g., "MYC", "TP53")
@@ -261,35 +232,31 @@ def get_gene_alteration_frequency(gene_symbol: str) -> dict:
         - data_source: str
         - error: str (only on failure)
     """
-    entrez_id = _get_entrez_id(gene_symbol)
-    if entrez_id is None:
-        return {
-            "gene": gene_symbol,
-            "error": f"Gene '{gene_symbol}' not found in cBioPortal",
-            "data_source": "TCGA PanCancer Atlas 2018 (cBioPortal)",
-        }
-
-    alteration_results = {}
-
-    with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as executor:
-        futures = {
-            executor.submit(_fetch_alterations_for_study, ct, entrez_id): ct
-            for ct in _TCGA_STUDIES
-        }
-        for future in as_completed(futures):
-            res = future.result()
-            alteration_results[res["cancer_prefix"]] = res
+    try:
+        entrez_id = _get_entrez_id(gene_symbol)
+        if entrez_id is None:
+            return _error(gene_symbol, f"Gene '{gene_symbol}' not found in cBioPortal")
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            mut_future = executor.submit(_fetch_by_study, "mutations", "mutations", entrez_id)
+            cna_future = executor.submit(_fetch_by_study, "molecular-data", "gistic", entrez_id, _CHUNKS)
+            seq_future = executor.submit(_fetch_sequenced_counts)
+            mutations = mut_future.result()
+            cna = cna_future.result()
+            sequenced = seq_future.result()
+    except requests.RequestException as e:
+        return _request_failed(gene_symbol, e)
 
     alteration_by_cancer = []
     total_mut = total_seq = total_amp = total_del = total_cna = 0
 
     for ct, cancer_name in _TCGA_STUDIES.items():
-        res = alteration_results.get(ct, {})
-        mut_count = res.get("mut_count", 0)
-        mut_total = res.get("mut_total", 0)
-        amp_count = res.get("amp_count", 0)
-        del_count = res.get("del_count", 0)
-        cna_total = res.get("cna_total", 0)
+        cna_data = cna.get(ct, [])
+        mut_count = len({m["sampleId"] for m in mutations.get(ct, []) if "sampleId" in m})
+        mut_total = sequenced.get(ct, 0)
+        # GISTIC: 2=amplification, 1=gain, 0=diploid, -1=hetloss, -2=homdel
+        amp_count = sum(1 for d in cna_data if d.get("value") == 2)
+        del_count = sum(1 for d in cna_data if d.get("value") == -2)
+        cna_total = len(cna_data)
 
         if mut_total == 0 and cna_total == 0:
             continue
@@ -334,7 +301,7 @@ def get_gene_alteration_frequency(gene_symbol: str) -> dict:
 def get_cbioportal_stats() -> dict:
     """Return basic stats about TCGA PanCancer Atlas data via cBioPortal API."""
     try:
-        resp = requests.get(f"{_BASE_URL}/info", timeout=_TIMEOUT, verify=_SSL_VERIFY)
+        resp = _session.get(f"{_BASE_URL}/info", timeout=_TIMEOUT, verify=_SSL_VERIFY)
         api_reachable = resp.status_code == 200
     except Exception:
         api_reachable = False
