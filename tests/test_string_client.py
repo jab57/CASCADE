@@ -8,7 +8,7 @@ from tools.ppi.string_client import STRINGClient, get_string_client
 
 
 class TestResolveToStringId:
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_resolve_success(self, mock_get):
         mock_get.return_value.json.return_value = [
             {"stringId": "9606.ENSP00000256078"}
@@ -19,7 +19,7 @@ class TestResolveToStringId:
         result = client._resolve_to_string_id("TP53")
         assert result == "9606.ENSP00000256078"
 
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_resolve_empty_response(self, mock_get):
         mock_get.return_value.json.return_value = []
         mock_get.return_value.raise_for_status = MagicMock()
@@ -28,7 +28,7 @@ class TestResolveToStringId:
         result = client._resolve_to_string_id("FAKEGENE")
         assert result is None
 
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_resolve_network_error(self, mock_get):
         mock_get.side_effect = requests.RequestException("Connection timeout")
 
@@ -39,7 +39,7 @@ class TestResolveToStringId:
 
 class TestGetInteractions:
     @patch.object(STRINGClient, "_resolve_to_string_id")
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_basic_interactions(self, mock_get, mock_resolve):
         mock_resolve.return_value = "9606.ENSP00000256078"
         mock_get.return_value.raise_for_status = MagicMock()
@@ -91,7 +91,7 @@ class TestGetInteractions:
         assert "Could not find protein" in result["error"]
 
     @patch.object(STRINGClient, "_resolve_to_string_id")
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_empty_interactions(self, mock_get, mock_resolve):
         mock_resolve.return_value = "9606.ENSP00000256078"
         mock_get.return_value.raise_for_status = MagicMock()
@@ -104,7 +104,7 @@ class TestGetInteractions:
         assert "No interactions found" in result["note"]
 
     @patch.object(STRINGClient, "_resolve_to_string_id")
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_network_error_during_interactions(self, mock_get, mock_resolve):
         mock_resolve.return_value = "9606.ENSP00000256078"
         mock_get.side_effect = requests.RequestException("API down")
@@ -115,7 +115,7 @@ class TestGetInteractions:
         assert "STRING API request failed" in result["error"]
 
     @patch.object(STRINGClient, "_resolve_to_string_id")
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_skips_self_interactions(self, mock_get, mock_resolve):
         mock_resolve.return_value = "9606.ENSP00000256078"
         mock_get.return_value.raise_for_status = MagicMock()
@@ -135,7 +135,7 @@ class TestGetInteractions:
         assert result["count"] == 0
 
     @patch.object(STRINGClient, "_resolve_to_string_id")
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_skips_duplicate_partners(self, mock_get, mock_resolve):
         mock_resolve.return_value = "9606.ENSP00000256078"
         mock_get.return_value.raise_for_status = MagicMock()
@@ -163,7 +163,7 @@ class TestGetInteractions:
         assert result["count"] == 1
 
     @patch.object(STRINGClient, "_resolve_to_string_id")
-    @patch("tools.ppi.string_client.requests.get")
+    @patch("tools.ppi.string_client._session.get")
     def test_partner_on_a_side(self, mock_get, mock_resolve):
         """When the query gene appears as preferredName_B, the partner is on the A side."""
         mock_resolve.return_value = "9606.ENSP00000256078"

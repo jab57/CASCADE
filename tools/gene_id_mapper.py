@@ -27,6 +27,9 @@ _ensembl_semaphore = threading.Semaphore(int(os.getenv('API_RATE_LIMIT', '3')))
 # via the bypass instead of burning a full 10s timeout per gene.
 _SSL_VERIFY = os.environ.get("CASCADE_SSL_NO_VERIFY", "0") != "1"
 
+# Shared so connections are reused across calls.
+_session = requests.Session()
+
 # Per-request timeout for Ensembl REST calls. Ensembl is best-effort metadata
 # enrichment, never on the critical path — a lookup is not worth 10s. Keep it
 # short so failures are cheap.
@@ -180,7 +183,7 @@ class GeneIDMapper:
             url = f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene_symbol}"
             headers = {"Content-Type": "application/json"}
             with _ensembl_semaphore:
-                response = requests.get(url, headers=headers, timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY)
+                response = _session.get(url, headers=headers, timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY)
 
             # Any HTTP response (incl. 404 "gene not found") means Ensembl is reachable.
             _record_ensembl_result(reachable=True)
@@ -216,7 +219,7 @@ class GeneIDMapper:
             url = f"https://rest.ensembl.org/lookup/id/{ensembl_id}"
             headers = {"Content-Type": "application/json"}
             with _ensembl_semaphore:
-                response = requests.get(url, headers=headers, timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY)
+                response = _session.get(url, headers=headers, timeout=_ENSEMBL_TIMEOUT, verify=_SSL_VERIFY)
 
             # Any HTTP response (incl. 404) means Ensembl is reachable.
             _record_ensembl_result(reachable=True)

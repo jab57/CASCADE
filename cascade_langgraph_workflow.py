@@ -25,6 +25,7 @@ from typing import Dict, List, TypedDict, Optional, Any, Literal
 from langgraph.graph import StateGraph, END
 from enum import Enum
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import json
@@ -1412,9 +1413,10 @@ class CascadeWorkflow:
 
         def _sync():
             try:
-                expression = get_gene_tumor_expression(gene_symbol)
-                alteration = get_gene_alteration_frequency(gene_symbol)
-                return {"expression": expression, "alteration": alteration}
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    expression = executor.submit(get_gene_tumor_expression, gene_symbol)
+                    alteration = executor.submit(get_gene_alteration_frequency, gene_symbol)
+                    return {"expression": expression.result(), "alteration": alteration.result()}
             except Exception as e:
                 logger.error(f"cBioPortal error: {e}")
                 return {"error": str(e)}
@@ -1687,6 +1689,29 @@ class CascadeWorkflow:
                 "providing primary tissue context beyond cell-line data."
             )
 
+        # A failed cBioPortal lookup must not read as "no tumor overexpression"
+        cbio_errors = {
+            part: (cbio.get(part) or {}).get("error")
+            for part in ("expression", "alteration")
+        }
+        if cbio.get("error"):  # the whole fetch failed
+            cbio_errors = dict.fromkeys(cbio_errors, cbio["error"])
+        cbio_errors = {part: msg for part, msg in cbio_errors.items() if msg}
+        for part, msg in cbio_errors.items():
+            key_findings.append(
+                f"TCGA primary tumor {part} data is unavailable ({msg}). "
+                "Its absence from this report is not evidence either way."
+            )
+
+        cbio_summary = None
+        if pan_z is not None or cbio_errors:
+            cbio_summary = {
+                "pan_cancer_mean_z": pan_z,
+                "tumor_overexpressed": tumor_overexpressed if pan_z is not None else None,
+            }
+            if cbio_errors:
+                cbio_summary["unavailable"] = cbio_errors
+
         return {
             "gene_role_context": role_context["context"],
             "primary_evidence_source": role_context["primary"],
@@ -1696,10 +1721,7 @@ class CascadeWorkflow:
             "source_disagreements": disagreements,
             "key_findings": key_findings,
             "depmap_essentiality": depmap if not depmap.get("not_found") else None,
-            "cbioportal_summary": {
-                "pan_cancer_mean_z": pan_z,
-                "tumor_overexpressed": tumor_overexpressed,
-            } if pan_z is not None else None
+            "cbioportal_summary": cbio_summary
         }
 
     # =========================================================================

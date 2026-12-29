@@ -796,6 +796,42 @@ class TestSynthesizeEvidenceEmbeddingFallback:
         assert entry["evidence"]["network"]["embedding_fallback"] is False
 
 
+class TestSynthesizeTumorDataUnavailable:
+    """A failed cBioPortal lookup is stated in the summary, not silently dropped."""
+
+    def _synthesize(self, cbio):
+        state = {"gene": "MYC", "gene_symbol": "MYC", "gene_role": "effector",
+                 "cbioportal_tumor_data": cbio}
+        return _make_workflow()._synthesize_evidence(state)
+
+    @staticmethod
+    def _unavailable(result):
+        return [f for f in result["key_findings"] if "is unavailable" in f]
+
+    def test_failed_expression_is_reported(self):
+        result = self._synthesize({"expression": {"error": "request failed"},
+                                   "alteration": {"mutation_frequency_pct": 1.0}})
+        assert result["cbioportal_summary"]["unavailable"] == {"expression": "request failed"}
+        assert result["cbioportal_summary"]["tumor_overexpressed"] is None
+        assert len(self._unavailable(result)) == 1
+
+    def test_failed_alteration_keeps_expression_result(self):
+        result = self._synthesize({"expression": {"pan_cancer_mean_z": 1.5},
+                                   "alteration": {"error": "request failed"}})
+        assert result["cbioportal_summary"]["tumor_overexpressed"] is True
+        assert list(result["cbioportal_summary"]["unavailable"]) == ["alteration"]
+
+    def test_failed_fetch_reports_both(self):
+        result = self._synthesize({"error": "boom"})
+        assert len(self._unavailable(result)) == 2
+
+    def test_successful_fetch_adds_nothing(self):
+        result = self._synthesize({"expression": {"pan_cancer_mean_z": 0.1},
+                                   "alteration": {"mutation_frequency_pct": 1.0}})
+        assert "unavailable" not in result["cbioportal_summary"]
+        assert not self._unavailable(result)
+
+
 class TestRouteNextAction:
     """Test _route_next_action maps state to correct node names."""
 
