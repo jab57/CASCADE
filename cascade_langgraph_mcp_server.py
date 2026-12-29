@@ -1717,32 +1717,35 @@ async def _quick_perturbation(args: dict) -> dict:
 
     if network_source == "tcga":
         # Resolve Ensembl ID for embedding lookup (network uses symbols)
-        if gene.upper().startswith("ENSG"):
-            embedding_gene_id = gene.upper()
-        else:
-            embedding_gene_id = workflow.gene_mapper.symbol_to_ensembl(gene_id)
-
+        embedding_gene_id, skip_reason = None, None
         try:
-            model = workflow._get_model()
-            if perturbation_type == "knockdown":
-                result = simulate_knockdown_with_embeddings(
+            if gene.upper().startswith("ENSG"):
+                embedding_gene_id = gene.upper()
+            else:
+                embedding_gene_id = workflow.gene_mapper.symbol_to_ensembl(gene_id, raise_on_failure=True)
+        except GeneLookupError as e:
+            skip_reason = str(e)
+        if embedding_gene_id is None:
+            skip_reason = skip_reason or f"no Ensembl ID for '{gene}'"
+
+        if skip_reason is None:
+            try:
+                model = workflow._get_model()
+                simulate = (simulate_knockdown_with_embeddings if perturbation_type == "knockdown"
+                            else simulate_overexpression_with_embeddings)
+                result = simulate(
                     network_df, gene_id, model, depth=depth, top_k=top_k,
                     embedding_gene=embedding_gene_id,
                     embedding_threshold=0.1,
                 )
-            else:
-                result = simulate_overexpression_with_embeddings(
-                    network_df, gene_id, model, depth=depth, top_k=top_k,
-                    embedding_gene=embedding_gene_id,
-                    embedding_threshold=0.1,
-                )
-            result["embedding_enhanced"] = True
-        except Exception:
-            if perturbation_type == "knockdown":
-                result = simulate_knockdown(network_df, gene_id, depth=depth, top_k=top_k)
-            else:
-                result = simulate_overexpression(network_df, gene_id, depth=depth, top_k=top_k)
+                result["embedding_enhanced"] = True
+            except Exception as e:
+                skip_reason = f"model unavailable: {str(e)[:50]}"
+        if skip_reason is not None:
+            simulate = simulate_knockdown if perturbation_type == "knockdown" else simulate_overexpression
+            result = simulate(network_df, gene_id, depth=depth, top_k=top_k)
             result["embedding_enhanced"] = False
+            result["note"] = f"Network-only ({skip_reason})"
     else:
         # Cell-type networks: use embedding-enhanced propagation (Ensembl IDs match model vocab)
         try:

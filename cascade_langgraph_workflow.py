@@ -1247,6 +1247,8 @@ class CascadeWorkflow:
                 # Use embedding_gene to pass Ensembl ID for model lookup while
                 # gene_id (symbol) is used for network propagation.
                 try:
+                    if ensembl_id is None:  # nothing to look up in the model
+                        raise ValueError(state.get("gene_lookup_error") or f"no Ensembl ID for '{gene_id}'")
                     model = self._get_model()
                     if perturbation_type == "knockdown":
                         result = simulate_knockdown_with_embeddings(
@@ -1264,12 +1266,13 @@ class CascadeWorkflow:
                         )
                     result["embedding_enhanced"] = True
                 except Exception as e:
-                    logger.warning(f"Model unavailable for TCGA, using network-only: {e}")
+                    logger.warning(f"Embeddings unavailable for TCGA, using network-only: {e}")
                     if perturbation_type == "knockdown":
                         result = simulate_knockdown(network_df, gene_id, depth=depth, top_k=top_k)
                     else:
                         result = simulate_overexpression(network_df, gene_id, fold_change=2.0, depth=depth, top_k=top_k)
                     result["embedding_enhanced"] = False
+                    result["note"] = f"Network-only ({e})"
                 return result
 
             return await asyncio.to_thread(_sync_tcga)
@@ -1464,6 +1467,9 @@ class CascadeWorkflow:
         ensembl_id = state["ensembl_id"]
         gene_mapper = self.gene_mapper
 
+        if ensembl_id is None:  # would otherwise read as a real, empty result
+            return {"error": state.get("gene_lookup_error") or f"No Ensembl ID for '{state['gene']}'"}
+
         def _sync():
             try:
                 model = self._get_model()
@@ -1522,6 +1528,9 @@ class CascadeWorkflow:
         ensembl_id = state["ensembl_id"]
         gene_symbol = state.get("gene_symbol", state["gene"])
         networks_dir = self.NETWORKS_DIR
+
+        if ensembl_id is None:  # would otherwise read as a real, empty result
+            return {"error": state.get("gene_lookup_error") or f"No Ensembl ID for '{state['gene']}'"}
 
         def _sync():
             results = {}
